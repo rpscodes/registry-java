@@ -90,7 +90,7 @@ public class KafkaProducerService {
             // STEP 4: AUTOMATIC VALIDATION BY APICURIO REGISTRY (THE REAL VALIDATION!)
             // ================================================================================================
             // This is where GUARANTEED validation happens! The AvroKafkaSerializer automatically:
-            // 1. Resolves artifact "demo" from group "my-group" in the registry
+            // 1. Resolves artifact from group in the registry (using Config.ARTIFACT_ID and Config.GROUP_ID)
             // 2. Retrieves the current schema from the registry (single source of truth!)
             // 3. Validates the GenericRecord against the registry schema during serialization
             // 4. Serializes to Avro binary format (if validation passes)
@@ -125,7 +125,7 @@ public class KafkaProducerService {
             logger.info("Custom message sent to topic: {}", Config.TOPIC_NAME);
             System.out.println("\n✓ Message sent successfully!");
             System.out.println("   Validation: ✓ Automatic (by Apicurio Registry)");
-            System.out.println("   Schema source: Registry (artifact 'demo' in group 'my-group')");
+            System.out.println("   Schema source: Registry (artifact '" + Config.ARTIFACT_ID + "' in group '" + Config.GROUP_ID + "')");
             System.out.println("   Record sent: " + record);
             
         } catch (Exception e) {
@@ -267,78 +267,98 @@ public class KafkaProducerService {
     }
 
     /**
-     * Creates a GenericRecord from JSON input.
+     * Creates a GenericRecord from JSON input using schema-driven validation.
+     * 
+     * This method dynamically inspects the schema to determine:
+     * - Which fields are required vs optional (based on default values)
+     * - Field types (including union types with null)
+     * - Default values for optional fields
+     * 
+     * ✅ Schema-driven: No hardcoded field names - adapts to any schema from registry!
      * 
      * NOTE: This method intentionally allows some type mismatches to pass through early validation
      * so that we can demonstrate REGISTRY validation in Step 4 catches them!
      * 
      * Example: If customer_id is provided as an integer (12345) instead of string ("CUST-001"),
-     * getJsonValue() will convert it to a Long, and builder.set() won't immediately fail.
+     * extractValueFromJsonForField() will convert it to a Long, and builder.set() won't immediately fail.
      * The builder.build() may or may not catch it, but REGISTRY validation during serialization
      * will ALWAYS catch it - that's the guarantee!
      */
     private GenericRecord createRecordFromJson(String jsonString, Schema schema) throws Exception {
         logger.info("Parsing JSON and creating record from user input");
+        logger.info("Using schema-driven validation - no hardcoded field names!");
         logger.info("Note: Early validation may miss some type errors - registry validation will catch them!");
         
         JsonObject jsonObject = new JsonParser().parse(jsonString).getAsJsonObject();
-        
         GenericRecordBuilder builder = new GenericRecordBuilder(schema);
         
-        // Parse required fields
-        if (jsonObject.has("customer_id")) {
-            Object customerId = getJsonValue(jsonObject.get("customer_id"));
-            builder.set("customer_id", customerId);
-        } else {
-            throw new IllegalArgumentException("Missing required field: customer_id");
-        }
-        
-        if (jsonObject.has("first_name")) {
-            builder.set("first_name", jsonObject.get("first_name").getAsString());
-        } else {
-            throw new IllegalArgumentException("Missing required field: first_name");
-        }
-        
-        if (jsonObject.has("last_name")) {
-            builder.set("last_name", jsonObject.get("last_name").getAsString());
-        } else {
-            throw new IllegalArgumentException("Missing required field: last_name");
-        }
-        
-        // Parse optional fields
-        if (jsonObject.has("email")) {
-            if (jsonObject.get("email").isJsonNull()) {
-                builder.set("email", null);
-            } else {
-                builder.set("email", jsonObject.get("email").getAsString());
+        // Iterate through all fields in the schema (schema-driven approach)
+        for (Schema.Field field : schema.getFields()) {
+            String fieldName = field.name();
+            Schema fieldSchema = field.schema();
+            
+            // Determine if field is optional (has a default value)
+            // Use reflection to access defaultValue() since it's package-private
+            Object defaultValue = null;
+            boolean hasDefaultValue = false;
+            try {
+                java.lang.reflect.Method defaultValueMethod = Schema.Field.class.getDeclaredMethod("defaultValue");
+                defaultValueMethod.setAccessible(true);
+                defaultValue = defaultValueMethod.invoke(field);
+                // Check if field has a default value defined (even if it's null)
+                // Use a different approach: check if the method returns something or if field has default indicator
+                java.lang.reflect.Method hasDefaultValueMethod = Schema.Field.class.getDeclaredMethod("hasDefaultValue");
+                hasDefaultValueMethod.setAccessible(true);
+                hasDefaultValue = (Boolean) hasDefaultValueMethod.invoke(field);
+            } catch (Exception e) {
+                // If reflection fails, check if field is nullable (union with null)
+                // Nullable fields are typically optional
+                logger.debug("Could not access defaultValue/hasDefaultValue for field {}: {}", fieldName, e.getMessage());
             }
-        }
-        
-        if (jsonObject.has("age")) {
-            if (jsonObject.get("age").isJsonNull()) {
-                builder.set("age", null);
+            
+            // Check if field is nullable (union type with null)
+            boolean isNullable = fieldSchema.getType() == Schema.Type.UNION && 
+                                fieldSchema.getTypes().contains(Schema.create(Schema.Type.NULL));
+            
+            boolean isOptional = hasDefaultValue || isNullable;
+            
+            if (jsonObject.has(fieldName)) {
+                // Field provided in JSON - extract and set value
+                Object value = extractValueFromJsonForField(jsonObject.get(fieldName), fieldSchema);
+                builder.set(fieldName, value);
+            } else if (!isOptional) {
+                // Required field missing - throw error
+                throw new IllegalArgumentException(
+                    "Missing required field: '" + fieldName + "' (type: " + fieldSchema.getType() + ")");
             } else {
-                builder.set("age", jsonObject.get("age").getAsInt());
+                // Optional field missing - let GenericRecordBuilder use schema default
+                // This is the safest approach: don't explicitly set null for union types with null defaults
+                // GenericRecordBuilder will correctly handle the schema's default value (even if it's null)
+                // during build(), avoiding serialization issues with NullNode
+                if (hasDefaultValue) {
+                    // Field has a default in schema (even if it's null) - let builder handle it
+                    // Don't call builder.set() - GenericRecordBuilder will use the schema default
+                    logger.debug("Field '{}' has default value, letting GenericRecordBuilder handle it", fieldName);
+                } else if (isNullable) {
+                    // For nullable fields (union with null), also let GenericRecordBuilder handle it
+                    // This avoids serialization issues with NullNode when the schema has "default": null
+                    // The builder will use the schema's default or handle null according to Avro's rules
+                    logger.debug("Field '{}' is nullable, letting GenericRecordBuilder handle default", fieldName);
+                }
+                // GenericRecordBuilder will handle it during build() using the schema definition
             }
-        }
-        
-        if (jsonObject.has("is_active")) {
-            builder.set("is_active", jsonObject.get("is_active").getAsBoolean());
-        } else {
-            builder.set("is_active", true); // default value
-        }
-        
-        if (jsonObject.has("signup_date")) {
-            builder.set("signup_date", jsonObject.get("signup_date").getAsLong());
-        } else {
-            builder.set("signup_date", System.currentTimeMillis());
         }
         
         return builder.build();
     }
     
     /**
-     * Converts JSON element to Java object.
+     * Extracts value from JSON element based on the field's schema type.
+     * 
+     * This method handles:
+     * - Union types (e.g., ["null", "string"]) - extracts the non-null type
+     * - Primitive types (string, int, long, boolean, etc.)
+     * - Null values
      * 
      * ⚠️ INTENTIONAL BEHAVIOR: This method allows wrong types to pass through (e.g., integer for string field).
      * This is by design to demonstrate that REGISTRY validation in Step 4 will catch these errors!
@@ -347,29 +367,121 @@ public class KafkaProducerService {
      * this will return a Long value, allowing it to bypass early validation so we can
      * see registry validation catch it during serialization.
      */
-    private Object getJsonValue(com.google.gson.JsonElement element) {
-        if (element.isJsonPrimitive()) {
-            com.google.gson.JsonPrimitive primitive = element.getAsJsonPrimitive();
-            if (primitive.isString()) {
-                return primitive.getAsString();
-            } else if (primitive.isNumber()) {
-                // INTENTIONAL: Return number as-is - this allows wrong types to pass through
-                // so registry validation can demonstrate catching them during serialization!
-                // Example: customer_id expects string, but user provides 12345 (int)
-                // This will be caught by AvroKafkaSerializer during producer.send()
-                Number num = primitive.getAsNumber();
-                if (num instanceof Integer || (num instanceof Double && num.doubleValue() == num.intValue())) {
-                    return num.intValue();
-                }
-                return num.longValue();
-            } else if (primitive.isBoolean()) {
-                return primitive.getAsBoolean();
-            }
-        }
+    private Object extractValueFromJsonForField(com.google.gson.JsonElement element, Schema fieldSchema) {
+        // Handle null values
         if (element.isJsonNull()) {
             return null;
         }
-        return element.getAsString();
+        
+        // Handle union types (e.g., ["null", "string"])
+        if (fieldSchema.getType() == Schema.Type.UNION) {
+            // Find the non-null type in the union
+            Schema nonNullSchema = null;
+            for (Schema unionMember : fieldSchema.getTypes()) {
+                if (unionMember.getType() != Schema.Type.NULL) {
+                    nonNullSchema = unionMember;
+                    break;
+                }
+            }
+            
+            if (nonNullSchema != null) {
+                return extractValueByType(element, nonNullSchema);
+            }
+            // If all types are null (shouldn't happen), return null
+            return null;
+        }
+        
+        // Handle regular (non-union) types
+        return extractValueByType(element, fieldSchema);
+    }
+    
+    /**
+     * Extracts value from JSON element based on the specific Avro schema type.
+     * 
+     * ⚠️ INTENTIONAL: Allows wrong types to pass through to demonstrate registry validation.
+     */
+    private Object extractValueByType(com.google.gson.JsonElement element, Schema schema) {
+        if (element.isJsonNull()) {
+            return null;
+        }
+        
+        if (!element.isJsonPrimitive()) {
+            // For non-primitive types, return as string (shouldn't happen for our schema)
+            return element.getAsString();
+        }
+        
+        com.google.gson.JsonPrimitive primitive = element.getAsJsonPrimitive();
+        Schema.Type avroType = schema.getType();
+        
+        switch (avroType) {
+            case STRING:
+                // INTENTIONAL: If number provided instead of string, return as number
+                // This allows wrong types to pass through so registry validation can catch them
+                if (primitive.isString()) {
+                    return primitive.getAsString();
+                } else if (primitive.isNumber()) {
+                    // Wrong type - return as number to demonstrate registry validation
+                    Number num = primitive.getAsNumber();
+                    return num.longValue();
+                }
+                return primitive.getAsString();
+                
+            case INT:
+                if (primitive.isNumber()) {
+                    return primitive.getAsInt();
+                } else if (primitive.isString()) {
+                    // Try to parse string as int
+                    try {
+                        return Integer.parseInt(primitive.getAsString());
+                    } catch (NumberFormatException e) {
+                        throw new IllegalArgumentException("Cannot convert string to int for field");
+                    }
+                }
+                break;
+                
+            case LONG:
+                if (primitive.isNumber()) {
+                    Number num = primitive.getAsNumber();
+                    if (num instanceof Long || num instanceof Integer) {
+                        return num.longValue();
+                    }
+                    return num.longValue();
+                } else if (primitive.isString()) {
+                    try {
+                        return Long.parseLong(primitive.getAsString());
+                    } catch (NumberFormatException e) {
+                        throw new IllegalArgumentException("Cannot convert string to long for field");
+                    }
+                }
+                break;
+                
+            case BOOLEAN:
+                if (primitive.isBoolean()) {
+                    return primitive.getAsBoolean();
+                } else if (primitive.isString()) {
+                    return Boolean.parseBoolean(primitive.getAsString());
+                }
+                break;
+                
+            case FLOAT:
+                if (primitive.isNumber()) {
+                    return primitive.getAsFloat();
+                }
+                break;
+                
+            case DOUBLE:
+                if (primitive.isNumber()) {
+                    return primitive.getAsDouble();
+                }
+                break;
+                
+            default:
+                // For other types, return as string
+                return primitive.getAsString();
+        }
+        
+        // Fallback: return as string
+        return primitive.getAsString();
     }
 
     /**
@@ -404,13 +516,13 @@ public class KafkaProducerService {
         props.put("apicurio.registry.url", Config.REGISTRY_URL);
         
         // Use EXPLICIT_ARTIFACT_GROUP_ID to specify which group contains the schema artifact
-        // This ensures the serializer looks in "my-group" instead of defaulting to "default"
+        // This ensures the serializer looks in Config.GROUP_ID instead of defaulting to "default"
         // Property: "apicurio.registry.artifact.group-id" (from SerdeConfig.EXPLICIT_ARTIFACT_GROUP_ID)
         // Reference: https://www.apicur.io/registry/docs/apicurio-registry/3.1.x/getting-started/assembly-configuring-kafka-client-serdes.html
         props.put("apicurio.registry.artifact.group-id", Config.GROUP_ID);
         
         // Artifact resolution: SimpleTopicIdStrategy uses topic name as artifact ID
-        // So for topic "demo", it looks for artifact "demo" in group "my-group"
+        // Uses Config.TOPIC_NAME as artifact ID and looks in Config.GROUP_ID
         props.put("apicurio.registry.artifact-resolver-strategy", "io.apicurio.registry.serde.strategy.SimpleTopicIdStrategy");
         
         // Configuration options
