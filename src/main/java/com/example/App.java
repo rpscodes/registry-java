@@ -65,12 +65,12 @@ public class App {
     }
 
     private static void fetchAndDisplaySchema(KafkaProducerService producerService) {
-        logger.info("\n=== Scenario 2: Fetching Schema from Registry ===");
+        logger.info("\n=== Scenario 2: Fetching LATEST Schema from Registry ===");
         
         try {
             Schema schema = producerService.fetchSchema();
-            System.out.println("\n✓ Successfully fetched schema from registry!");
-            System.out.println("\nSchema Definition:");
+            System.out.println("\n✓ Successfully fetched LATEST schema from registry!");
+            System.out.println("\nSchema Definition (LATEST VERSION):");
             System.out.println("==================");
             System.out.println(schema.toString(true));
             

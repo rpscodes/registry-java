@@ -14,6 +14,7 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import io.apicurio.registry.serde.avro.AvroKafkaSerializer;
 
+import com.google.gson.JsonArray;
 import com.google.gson.JsonObject;
 import com.google.gson.JsonParser;
 import java.io.InputStream;
@@ -230,37 +231,135 @@ public class KafkaProducerService {
      * instances. The schema is needed for STRUCTURE, not validation.
      */
     private Schema fetchSchemaFromRegistry() throws Exception {
-        logger.info("Fetching schema from Apicurio Registry (for GenericRecord construction only)...");
+        logger.info("Fetching LATEST schema from Apicurio Registry (for GenericRecord construction only)...");
         
         String encodedGroupId = URLEncoder.encode(Config.GROUP_ID, StandardCharsets.UTF_8.toString());
         String encodedArtifactId = URLEncoder.encode(Config.ARTIFACT_ID, StandardCharsets.UTF_8.toString());
-        String encodedVersion = URLEncoder.encode(Config.ARTIFACT_VERSION, StandardCharsets.UTF_8.toString());
-        
-        String url = String.format("%s/groups/%s/artifacts/%s/versions/%s/content",
-            Config.REGISTRY_URL, encodedGroupId, encodedArtifactId, encodedVersion);
-        
-        logger.info("Registry URL: {}", url);
         
         CloseableHttpClient httpClient = HttpClients.createDefault();
-        HttpGet request = new HttpGet(url);
+        
+        // Step 1: Fetch list of all versions to find the latest
+        // Retry logic for 503 (Service Unavailable) errors
+        String versionsUrl = String.format("%s/groups/%s/artifacts/%s/versions",
+            Config.REGISTRY_URL, encodedGroupId, encodedArtifactId);
+        
+        logger.info("Fetching versions list from: {}", versionsUrl);
+        
+        String latestVersion;
+        int maxRetries = 3;
+        int retryDelayMs = 1000; // Start with 1 second
+        String versionsContent = null;
+        boolean success = false;
+        
+        for (int attempt = 1; attempt <= maxRetries; attempt++) {
+            try {
+                HttpGet versionsRequest = new HttpGet(versionsUrl);
+                final int currentAttempt = attempt;
+                versionsContent = httpClient.execute(versionsRequest, response -> {
+                    int status = response.getCode();
+                    if (status >= 200 && status < 300) {
+                        try (InputStream inputStream = response.getEntity().getContent()) {
+                            return new String(inputStream.readAllBytes(), StandardCharsets.UTF_8);
+                        }
+                    } else if (status == 503) {
+                        // 503 Service Unavailable - will be retried by outer loop
+                        throw new RuntimeException("HTTP 503 - Service temporarily unavailable (attempt " + currentAttempt + ")");
+                    } else {
+                        throw new RuntimeException("HTTP error " + status + " fetching versions list");
+                    }
+                });
+                // Success - break out of retry loop
+                success = true;
+                break;
+            } catch (Exception e) {
+                boolean is503Error = e.getMessage() != null && e.getMessage().contains("503");
+                if (attempt < maxRetries && is503Error) {
+                    logger.warn("Attempt {}/{} failed with 503 error, retrying in {}ms...", attempt, maxRetries, retryDelayMs);
+                    try {
+                        Thread.sleep(retryDelayMs);
+                    } catch (InterruptedException ie) {
+                        Thread.currentThread().interrupt();
+                        throw new RuntimeException("Interrupted during retry", ie);
+                    }
+                    retryDelayMs *= 2; // Exponential backoff
+                } else {
+                    // Not a retryable error or out of retries
+                    httpClient.close();
+                    throw e;
+                }
+            }
+        }
+        
+        if (!success || versionsContent == null) {
+            httpClient.close();
+            throw new RuntimeException("Failed to fetch versions list after " + maxRetries + " attempts");
+        }
+        
+        try {
+            
+            // Parse response object - it contains a "versions" array
+            JsonObject versionsResponse = new JsonParser().parse(versionsContent).getAsJsonObject();
+            JsonArray versionsArray = versionsResponse.getAsJsonArray("versions");
+            
+            int maxVersion = 0;
+            String latestVersionStr = null;
+            
+            for (int i = 0; i < versionsArray.size(); i++) {
+                JsonObject versionObj = versionsArray.get(i).getAsJsonObject();
+                String versionStr = versionObj.get("version").getAsString();
+                try {
+                    int versionNum = Integer.parseInt(versionStr);
+                    if (versionNum > maxVersion) {
+                        maxVersion = versionNum;
+                    }
+                } catch (NumberFormatException e) {
+                    // If version is not numeric, compare as strings (fallback)
+                    if (latestVersionStr == null || versionStr.compareTo(latestVersionStr) > 0) {
+                        latestVersionStr = versionStr;
+                    }
+                }
+            }
+            
+            if (maxVersion > 0) {
+                latestVersion = String.valueOf(maxVersion);
+            } else if (latestVersionStr != null) {
+                latestVersion = latestVersionStr;
+            } else {
+                throw new RuntimeException("No versions found for artifact");
+            }
+            
+            logger.info("Latest version found: {}", latestVersion);
+            
+        } catch (Exception e) {
+            httpClient.close();
+            throw e;
+        }
+        
+        // Step 2: Fetch the latest version's content
+        String encodedVersion = URLEncoder.encode(latestVersion, StandardCharsets.UTF_8.toString());
+        String contentUrl = String.format("%s/groups/%s/artifacts/%s/versions/%s/content",
+            Config.REGISTRY_URL, encodedGroupId, encodedArtifactId, encodedVersion);
+        
+        logger.info("Fetching schema content from version {}: {}", latestVersion, contentUrl);
         
         String content;
         try {
-            content = httpClient.execute(request, response -> {
+            HttpGet contentRequest = new HttpGet(contentUrl);
+            content = httpClient.execute(contentRequest, response -> {
                 int status = response.getCode();
                 if (status >= 200 && status < 300) {
                     try (InputStream inputStream = response.getEntity().getContent()) {
                         return new String(inputStream.readAllBytes(), StandardCharsets.UTF_8);
                     }
                 } else {
-                    throw new RuntimeException("HTTP error " + status + " fetching schema");
+                    throw new RuntimeException("HTTP error " + status + " fetching schema content");
                 }
             });
         } finally {
             httpClient.close();
         }
         
-        logger.info("Schema content retrieved successfully");
+        logger.info("Schema content retrieved successfully (version {})", latestVersion);
         
         Schema.Parser parser = new Schema.Parser();
         return parser.parse(content);
